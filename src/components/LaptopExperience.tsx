@@ -14,6 +14,7 @@ import {
   Vector3,
 } from 'three';
 import type { ViewId } from '../config/site';
+import { subscribeToDeviceTilt } from '../utils/deviceTilt';
 
 interface LaptopExperienceProps {
   activeView: ViewId;
@@ -73,6 +74,8 @@ const VIEW_INDEX: Record<ViewId, number> = {
   education: 4,
   contact: 5,
 };
+
+const DEVICE_MOTION_SMOOTHING_RATE = 12;
 
 const SCREEN_CORNERS = [
   [-4.06, 2.29, 0.0175],
@@ -147,6 +150,7 @@ function LaptopModel({
   const crystalRef = useRef<Mesh>(null);
   const beadRef = useRef<Mesh>(null);
   const pointer = useRef({ x: 0, y: 0 });
+  const deviceTilt = useRef({ x: 0, y: 0 });
   const projectedCorners = useRef(SCREEN_CORNERS.map(() => new Vector3()));
   const screenCenter = useRef(new Vector3());
   const worldScale = useRef(new Vector3());
@@ -169,6 +173,15 @@ function LaptopModel({
     window.addEventListener('pointermove', handlePointerMove, { passive: true });
     return () => window.removeEventListener('pointermove', handlePointerMove);
   }, [invalidate, reducedMotion]);
+
+  useEffect(
+    () =>
+      subscribeToDeviceTilt((sample) => {
+        deviceTilt.current.x = sample.x;
+        deviceTilt.current.y = sample.y;
+      }),
+    [],
+  );
 
   useFrame((state, delta) => {
     const laptop = laptopRef.current;
@@ -199,18 +212,31 @@ function LaptopModel({
         : 0;
     const laptopScrollProgress = isPhoneViewport ? 0 : scrollProgress;
     const routeProgress = VIEW_INDEX[activeView] / 5;
-    const smooth = 1 - Math.exp(-4.4 * delta);
+    const smooth =
+      1 -
+      Math.exp(
+        -(isPhoneViewport ? DEVICE_MOTION_SMOOTHING_RATE : 4.4) * delta,
+      );
     const compactScale = Math.min(1, viewport.width / 9.2);
+    const deviceX = isPhoneViewport ? deviceTilt.current.x : 0;
+    const deviceY = isPhoneViewport ? deviceTilt.current.y : 0;
     const targetX = reducedMotion
       ? 0
-      : pointer.current.y * -0.035 + laptopScrollProgress * 0.035;
+      : pointer.current.y * -0.035 +
+        laptopScrollProgress * 0.035 -
+        deviceY * 0.045;
     const targetY = reducedMotion
       ? 0
-      : pointer.current.x * 0.075 + (routeProgress - 0.5) * 0.035;
+      : pointer.current.x * 0.075 +
+        (routeProgress - 0.5) * 0.035 +
+        deviceX * 0.075;
+    const targetZ =
+      reducedMotion || !isPhoneViewport ? 0 : deviceX * -0.035;
     const targetYPosition = -0.22 + laptopScrollProgress * 0.12;
 
     laptop.rotation.x += (targetX - laptop.rotation.x) * smooth;
     laptop.rotation.y += (targetY - laptop.rotation.y) * smooth;
+    laptop.rotation.z += (targetZ - laptop.rotation.z) * smooth;
     laptop.position.y += (targetYPosition - laptop.position.y) * smooth;
     laptop.scale.setScalar(compactScale);
 

@@ -1,5 +1,16 @@
 import { createPortal } from 'react-dom';
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from 'react';
+import {
+  dispatchDeviceTilt,
+  getDeviceTiltPermissionStatus,
+  setDeviceTiltPermissionStatus,
+} from '../utils/deviceTilt';
 
 const frameModules = import.meta.glob('/src/assets/character-frames-webp/*.webp', {
   eager: true,
@@ -28,6 +39,7 @@ const SUBJECT_CENTER_Y_FRAC = 0.4;
 const DEAD_ZONE_FRAC = 0.05;
 const FALLBACK_BG_HEX = '#F3E1D3';
 const SMOOTHING_RATE = 8;
+const SENSOR_FRAME_SMOOTHING_RATE = 14;
 const SETTLE_EPSILON = 0.001;
 const TARGET_FRAME_EPSILON = 0.35;
 const MOBILE_LAYOUT_QUERY =
@@ -35,7 +47,7 @@ const MOBILE_LAYOUT_QUERY =
 const PORTRAIT_SLOT_LAYOUT_QUERY =
   '(max-width: 900px), (max-height: 500px) and (orientation: landscape)';
 const MAX_SENSOR_TILT_DEGREES = 24;
-const SENSOR_FILTER_RATE = 10;
+const SENSOR_FILTER_RATE = 18;
 
 type MotionStatus =
   | 'idle'
@@ -255,8 +267,9 @@ export function CharacterCanvas({
     typeof window !== 'undefined' &&
     window.matchMedia(PORTRAIT_SLOT_LAYOUT_QUERY).matches,
   );
-  const [permissionFlow, setPermissionFlow] =
-    useState<PermissionFlow>('prompt');
+  const [permissionFlow, setPermissionFlow] = useState<PermissionFlow>(() =>
+    getDeviceTiltPermissionStatus(),
+  );
   const [sensorUnavailable, setSensorUnavailable] = useState(false);
   const [fallbackVisible, setFallbackVisible] = useState(
     TOTAL_FRAMES === 0 || !FRAME_COUNT_VALID,
@@ -295,8 +308,7 @@ export function CharacterCanvas({
   ]);
 
   const shouldTrackDeviceMotion =
-    isMobileLayout &&
-    (isHomeActive || (is3dMode && displayMode === 'screen'));
+    isMobileLayout && displayMode === 'screen';
 
   useEffect(() => {
     const query = window.matchMedia(MOBILE_LAYOUT_QUERY);
@@ -352,6 +364,7 @@ export function CharacterCanvas({
   // Required animation refs (kept out of React state to prevent re-renders)
   const targetFrame = useRef<number>(NEUTRAL_FRAME_INDEX);
   const currentFrame = useRef<number>(NEUTRAL_FRAME_INDEX);
+  const motionSmoothingRateRef = useRef(SMOOTHING_RATE);
   const lastDrawnFrameRef = useRef<number>(-1);
   const rafIdRef = useRef<number | null>(null);
   const lastTickTimeRef = useRef<number>(0);
@@ -699,7 +712,8 @@ export function CharacterCanvas({
         currentFrame.current = target;
       } else {
         // Time-based smoothing along the shortest path around the circular sequence.
-        const alpha = 1 - Math.exp(-SMOOTHING_RATE * deltaTime);
+        const alpha =
+          1 - Math.exp(-motionSmoothingRateRef.current * deltaTime);
         const delta = shortestCircularDelta(
           currentFrame.current,
           target,
@@ -736,6 +750,9 @@ export function CharacterCanvas({
     };
 
     const returnToNeutral = () => {
+      motionSmoothingRateRef.current = isMobileLayoutRef.current
+        ? SENSOR_FRAME_SMOOTHING_RATE
+        : SMOOTHING_RATE;
       if (targetFrame.current === NEUTRAL_FRAME_INDEX) return;
       targetFrame.current = NEUTRAL_FRAME_INDEX;
       ensureLoop();
@@ -744,6 +761,7 @@ export function CharacterCanvas({
 
     updateMotionFrameRef.current = (x, y) => {
       if (reducedMotionRef.current) return;
+      motionSmoothingRateRef.current = SENSOR_FRAME_SMOOTHING_RATE;
       const magnitude = Math.hypot(x, y);
       if (magnitude < 0.12) {
         returnToNeutral();
@@ -776,6 +794,7 @@ export function CharacterCanvas({
     // circular sequence: right = 0, up = 1/4, left = 1/2, down = 3/4 of the loop.
     const updateTargetFromPointer = (clientX: number, clientY: number) => {
       if (reducedMotionRef.current || isMobileLayoutRef.current) return;
+      motionSmoothingRateRef.current = SMOOTHING_RATE;
 
       const geom = geometryRef.current;
       const rect = canvas.getBoundingClientRect();
@@ -862,6 +881,7 @@ export function CharacterCanvas({
 
     let easterEggTimer: number | null = null;
     const handleEasterEgg = () => {
+      motionSmoothingRateRef.current = SMOOTHING_RATE;
       targetFrame.current = 94;
       prioritizeAround(94);
       ensureLoop();
@@ -951,6 +971,9 @@ export function CharacterCanvas({
         sensorFrameId = null;
       }
       returnToNeutralRef.current();
+      if (is3dModeRef.current && displayMode === 'screen') {
+        dispatchDeviceTilt({ x: 0, y: 0 });
+      }
       startSensorTimeout();
     };
 
@@ -958,8 +981,6 @@ export function CharacterCanvas({
       if (
         document.hidden ||
         !isMobileLayoutRef.current ||
-        (!isHomeActiveRef.current &&
-          !(is3dModeRef.current && displayMode === 'screen')) ||
         event.beta === null ||
         event.gamma === null ||
         !Number.isFinite(event.beta) ||
@@ -1018,6 +1039,9 @@ export function CharacterCanvas({
         filteredX += (normalizedX - filteredX) * alpha;
         filteredY += (normalizedY - filteredY) * alpha;
         updateMotionFrameRef.current(filteredX, filteredY);
+        if (is3dModeRef.current && displayMode === 'screen') {
+          dispatchDeviceTilt({ x: filteredX, y: filteredY });
+        }
       });
     };
 
@@ -1101,12 +1125,10 @@ export function CharacterCanvas({
     requestPermission,
   ]);
 
-  const enableMotion = async () => {
-    if (!requestPermission) {
-      startOrientationRef.current?.();
-      return;
-    }
+  const requestMotionPermission = useCallback(async () => {
     if (
+      !requestPermission ||
+      !orientationConstructor ||
       permissionFlow !== 'prompt' ||
       permissionRequestAttemptedRef.current
     ) {
@@ -1125,18 +1147,57 @@ export function CharacterCanvas({
         '[CharacterCanvas] Device orientation permission request failed.',
         error,
       );
+      setDeviceTiltPermissionStatus('denied');
       setPermissionFlow('denied');
       return;
     }
 
     if (permission !== 'granted') {
+      setDeviceTiltPermissionStatus('denied');
       setPermissionFlow('denied');
       return;
     }
 
+    setDeviceTiltPermissionStatus('granted');
     setPermissionFlow('granted');
     startOrientationRef.current?.();
-  };
+  }, [orientationConstructor, permissionFlow, requestPermission]);
+
+  useEffect(() => {
+    if (
+      !shouldTrackDeviceMotion ||
+      reducedMotion ||
+      !requestPermission ||
+      permissionFlow !== 'prompt'
+    ) {
+      return;
+    }
+
+    const requestFromGesture = (event: Event) => {
+      if (!event.isTrusted) return;
+      if (
+        event instanceof KeyboardEvent &&
+        event.key !== 'Enter' &&
+        event.key !== ' '
+      ) {
+        return;
+      }
+      void requestMotionPermission();
+    };
+
+    window.addEventListener('click', requestFromGesture, true);
+    window.addEventListener('keydown', requestFromGesture, true);
+    return () => {
+      window.removeEventListener('click', requestFromGesture, true);
+      window.removeEventListener('keydown', requestFromGesture, true);
+    };
+  }, [
+    shouldTrackDeviceMotion,
+    reducedMotion,
+    requestPermission,
+    permissionFlow,
+    requestMotionPermission,
+  ]);
 
   const effectiveMotionStatus: MotionStatus =
     !shouldTrackDeviceMotion
@@ -1168,24 +1229,14 @@ export function CharacterCanvas({
     />
   );
 
-  const screenMotionControl =
+  const screenMotionStatus =
     is3dMode &&
     displayMode === 'screen' &&
     isMobileLayout &&
-    (effectiveMotionStatus === 'needs-permission' ||
-      effectiveMotionStatus === 'requesting' ||
+    (effectiveMotionStatus === 'requesting' ||
       effectiveMotionStatus === 'denied' ||
       effectiveMotionStatus === 'unavailable') ? (
-      <div className="character-motion-control--screen">
-        {effectiveMotionStatus === 'needs-permission' && (
-          <button
-            type="button"
-            onClick={() => void enableMotion()}
-            aria-label="Enable character motion tracking"
-          >
-            Enable motion
-          </button>
-        )}
+      <div className="character-motion-status--screen">
         {effectiveMotionStatus === 'requesting' && (
           <span role="status">Requesting motion access…</span>
         )}
@@ -1208,16 +1259,6 @@ export function CharacterCanvas({
           <>
             {canvasContent}
             {!is3dMode &&
-              effectiveMotionStatus === 'needs-permission' && (
-                <button
-                  type="button"
-                  className="home-motion-control"
-                  onClick={() => void enableMotion()}
-                >
-                  Enable motion
-                </button>
-              )}
-            {!is3dMode &&
               effectiveMotionStatus === 'requesting' && (
                 <span className="home-motion-status" role="status">
                   Requesting motion access…
@@ -1232,7 +1273,7 @@ export function CharacterCanvas({
           </>,
           mobilePortraitTarget,
         )}
-        {screenMotionControl}
+        {screenMotionStatus}
       </>
     );
   }
@@ -1240,7 +1281,7 @@ export function CharacterCanvas({
   return (
     <>
       {canvasContent}
-      {screenMotionControl}
+      {screenMotionStatus}
     </>
   );
 }
