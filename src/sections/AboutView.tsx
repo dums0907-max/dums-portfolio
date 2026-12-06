@@ -1,5 +1,5 @@
 import { ArrowRight, Blocks, Compass, Sparkles } from 'lucide-react';
-import { motion } from 'framer-motion';
+import { motion, useInView } from 'framer-motion';
 import { useEffect, useRef, useState } from 'react';
 import { SITE_CONFIG, type ViewId } from '../config/site';
 
@@ -50,6 +50,8 @@ export function AboutView({
   const immediate = reducedMotion;
   const [selectedApproach, setSelectedApproach] = useState<string | null>(null);
   const aboutSurfaceRef = useRef<HTMLElement | null>(null);
+  const marqueeRef = useRef<HTMLDivElement | null>(null);
+  const marqueeInView = useInView(marqueeRef, { amount: 0.1 });
 
   const clearPortraitParallax = () => {
     aboutSurfaceRef.current?.style.removeProperty('--about-portrait-x');
@@ -269,7 +271,8 @@ export function AboutView({
         </motion.div>
 
         <div
-          className="about-statement-marquee"
+          ref={marqueeRef}
+          className={`about-statement-marquee${marqueeInView ? '' : ' about-statement-marquee--paused'}`}
           role="img"
           aria-label="Learn, create, experiment, improve"
         >

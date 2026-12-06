@@ -8,15 +8,35 @@ import { SITE_CONFIG, type ProjectItem, type ViewId } from './config/site';
 import Lenis from 'lenis';
 import { useHoverSound } from './hooks/useHoverSound';
 import { useReducedMotionPreference } from './hooks/useReducedMotionPreference';
-import { AboutView } from './sections/AboutView';
-import { ContactView } from './sections/ContactView';
-import { EducationView } from './sections/EducationView';
 import { HomeView } from './sections/HomeView';
-import { SkillsView } from './sections/SkillsView';
-import { WorkView } from './sections/WorkView';
 import { CommandPalette } from './components/CommandPalette';
 
 const LaptopExperience = lazy(() => import('./components/LaptopExperience'));
+const AboutView = lazy(() =>
+  import('./sections/AboutView').then(({ AboutView }) => ({
+    default: AboutView,
+  })),
+);
+const ContactView = lazy(() =>
+  import('./sections/ContactView').then(({ ContactView }) => ({
+    default: ContactView,
+  })),
+);
+const EducationView = lazy(() =>
+  import('./sections/EducationView').then(({ EducationView }) => ({
+    default: EducationView,
+  })),
+);
+const SkillsView = lazy(() =>
+  import('./sections/SkillsView').then(({ SkillsView }) => ({
+    default: SkillsView,
+  })),
+);
+const WorkView = lazy(() =>
+  import('./sections/WorkView').then(({ WorkView }) => ({
+    default: WorkView,
+  })),
+);
 
 const VALID_VIEWS = new Set<ViewId>(
   SITE_CONFIG.navigation.map((item) => item.id),
@@ -33,6 +53,8 @@ export function App() {
     return parseHashToView(window.location.hash);
   });
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [homePortraitSlot, setHomePortraitSlot] =
+    useState<HTMLDivElement | null>(null);
   const [selectedProject, setSelectedProject] = useState<ProjectItem | null>(
     null,
   );
@@ -132,6 +154,9 @@ export function App() {
       <CharacterCanvas
         reducedMotion={reducedMotion}
         displayMode="screen"
+        mobilePortraitTarget={homePortraitSlot}
+        isHomeActive={activeView === 'home'}
+        is3dMode={is3dMode}
       />
 
       <Header
@@ -166,55 +191,76 @@ export function App() {
                 ease: 'easeOut',
               }}
             >
-              {activeView === 'home' && (
-                <HomeView
-                  onNavigate={navigateTo}
-                  reducedMotion={reducedMotion}
-                  playEntrance={!homeEntrancePlayed}
-                  onEntranceComplete={markHomeEntranceComplete}
-                  onHover={sound.playHover}
-                  onClickSound={sound.playClick}
-                />
-              )}
-              {activeView === 'about' && (
-                <AboutView
-                  onNavigate={navigateTo}
-                  reducedMotion={reducedMotion}
-                  onHover={sound.playHover}
-                  onClickSound={sound.playClick}
-                />
-              )}
-              {activeView === 'skills' && (
-                <SkillsView reducedMotion={reducedMotion} />
-              )}
-              {activeView === 'work' && (
-                <WorkView
-                  selectedProject={selectedProject}
-                  onSelectProject={setSelectedProject}
-                  reducedMotion={reducedMotion}
-                  onHover={sound.playHover}
-                  onClickSound={sound.playClick}
-                />
-              )}
-              {activeView === 'education' && (
-                <EducationView
-                  onNavigate={navigateTo}
-                  onSelectProject={setSelectedProject}
-                  reducedMotion={reducedMotion}
-                  onHover={sound.playHover}
-                  onClickSound={sound.playClick}
-                />
-              )}
-              {activeView === 'contact' && (
-                <ContactView
-                  onHover={sound.playHover}
-                  onClickSound={sound.playClick}
-                />
-              )}
+              <Suspense
+                fallback={
+                  <div className="view-section view-section--panel" role="status">
+                    <div className="panel-shell">
+                      <span className="section-kicker">Loading section...</span>
+                    </div>
+                  </div>
+                }
+              >
+                {activeView === 'home' && (
+                  <HomeView
+                    onNavigate={navigateTo}
+                    onPortraitSlotChange={setHomePortraitSlot}
+                    reducedMotion={reducedMotion}
+                    playEntrance={!homeEntrancePlayed}
+                    onEntranceComplete={markHomeEntranceComplete}
+                    onHover={sound.playHover}
+                    onClickSound={sound.playClick}
+                  />
+                )}
+                {activeView === 'about' && (
+                  <AboutView
+                    onNavigate={navigateTo}
+                    reducedMotion={reducedMotion}
+                    onHover={sound.playHover}
+                    onClickSound={sound.playClick}
+                  />
+                )}
+                {activeView === 'skills' && (
+                  <SkillsView reducedMotion={reducedMotion} />
+                )}
+                {activeView === 'work' && (
+                  <WorkView
+                    selectedProject={selectedProject}
+                    onSelectProject={setSelectedProject}
+                    reducedMotion={reducedMotion}
+                    onHover={sound.playHover}
+                    onClickSound={sound.playClick}
+                  />
+                )}
+                {activeView === 'education' && (
+                  <EducationView
+                    onNavigate={navigateTo}
+                    onSelectProject={setSelectedProject}
+                    reducedMotion={reducedMotion}
+                    onHover={sound.playHover}
+                    onClickSound={sound.playClick}
+                  />
+                )}
+                {activeView === 'contact' && (
+                  <ContactView
+                    onHover={sound.playHover}
+                    onClickSound={sound.playClick}
+                  />
+                )}
+              </Suspense>
             </motion.div>
           </AnimatePresence>
         </div>
       </main>
+      {is3dMode && (
+        <MobileMenu
+          open={mobileMenuOpen}
+          activeView={activeView}
+          reducedMotion={reducedMotion}
+          onClose={() => setMobileMenuOpen(false)}
+          onNavigate={navigateTo}
+          onClickSound={sound.playClick}
+        />
+      )}
     </>
   );
 
@@ -442,14 +488,16 @@ export function App() {
         </div>
       )}
 
-      <MobileMenu
-        open={mobileMenuOpen}
-        activeView={activeView}
-        reducedMotion={reducedMotion}
-        onClose={() => setMobileMenuOpen(false)}
-        onNavigate={navigateTo}
-        onClickSound={sound.playClick}
-      />
+      {!is3dMode && (
+        <MobileMenu
+          open={mobileMenuOpen}
+          activeView={activeView}
+          reducedMotion={reducedMotion}
+          onClose={() => setMobileMenuOpen(false)}
+          onNavigate={navigateTo}
+          onClickSound={sound.playClick}
+        />
+      )}
 
       <CustomCursor reducedMotion={reducedMotion} />
       <CommandPalette

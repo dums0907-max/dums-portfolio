@@ -1,5 +1,5 @@
 import { motion, useMotionValue, useSpring } from 'framer-motion';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 interface CustomCursorProps {
   reducedMotion: boolean;
@@ -15,6 +15,13 @@ export function CustomCursor({ reducedMotion }: CustomCursorProps) {
   const [pressed, setPressed] = useState(false);
   const [cursorLabel, setCursorLabel] = useState<'VIEW' | 'COPY' | null>(null);
   const [externalLink, setExternalLink] = useState(false);
+  const feedbackRef = useRef({
+    visible: false,
+    interactive: false,
+    pressed: false,
+    cursorLabel: null as 'VIEW' | 'COPY' | null,
+    externalLink: false,
+  });
 
   const rawX = useMotionValue(-100);
   const rawY = useMotionValue(-100);
@@ -50,31 +57,73 @@ export function CustomCursor({ reducedMotion }: CustomCursorProps) {
       }
       rawX.set(event.clientX);
       rawY.set(event.clientY);
-      setVisible(true);
+      if (!feedbackRef.current.visible) {
+        feedbackRef.current.visible = true;
+        setVisible(true);
+      }
 
       const target = event.target as HTMLElement | null;
-      setInteractive(Boolean(target?.closest(INTERACTIVE_SELECTOR)));
-      setCursorLabel(
+      const nextInteractive = Boolean(target?.closest(INTERACTIVE_SELECTOR));
+      const nextCursorLabel =
         target?.closest('[data-cursor="project"]')
           ? 'VIEW'
           : target?.closest('[data-cursor="copy"]')
             ? 'COPY'
-            : null,
+            : null;
+      const nextExternalLink = Boolean(
+        target?.closest('a[target="_blank"], [data-cursor="external"]'),
       );
-      setExternalLink(Boolean(target?.closest('a[target="_blank"], [data-cursor="external"]')));
+
+      if (feedbackRef.current.interactive !== nextInteractive) {
+        feedbackRef.current.interactive = nextInteractive;
+        setInteractive(nextInteractive);
+      }
+      if (feedbackRef.current.cursorLabel !== nextCursorLabel) {
+        feedbackRef.current.cursorLabel = nextCursorLabel;
+        setCursorLabel(nextCursorLabel);
+      }
+      if (feedbackRef.current.externalLink !== nextExternalLink) {
+        feedbackRef.current.externalLink = nextExternalLink;
+        setExternalLink(nextExternalLink);
+      }
     };
 
-    const handleDown = () => setPressed(true);
-    const handleUp = () => setPressed(false);
-    const handleLeave = () => {
-      setVisible(false);
-      setInteractive(false);
+    const handleDown = () => {
+      if (feedbackRef.current.pressed) return;
+      feedbackRef.current.pressed = true;
+      setPressed(true);
+    };
+    const handleUp = () => {
+      if (!feedbackRef.current.pressed) return;
+      feedbackRef.current.pressed = false;
       setPressed(false);
-      setCursorLabel(null);
-      setExternalLink(false);
+    };
+    const handleLeave = () => {
+      const feedback = feedbackRef.current;
+      if (feedback.visible) {
+        feedback.visible = false;
+        setVisible(false);
+      }
+      if (feedback.interactive) {
+        feedback.interactive = false;
+        setInteractive(false);
+      }
+      if (feedback.pressed) {
+        feedback.pressed = false;
+        setPressed(false);
+      }
+      if (feedback.cursorLabel !== null) {
+        feedback.cursorLabel = null;
+        setCursorLabel(null);
+      }
+      if (feedback.externalLink) {
+        feedback.externalLink = false;
+        setExternalLink(false);
+      }
     };
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Tab') {
+      if (event.key === 'Tab' && feedbackRef.current.visible) {
+        feedbackRef.current.visible = false;
         setVisible(false);
       }
     };

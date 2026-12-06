@@ -5,6 +5,7 @@ import { SITE_CONFIG, type ViewId } from '../config/site';
 
 interface HomeViewProps {
   onNavigate: (view: ViewId) => void;
+  onPortraitSlotChange: (element: HTMLDivElement | null) => void;
   reducedMotion: boolean;
   playEntrance: boolean;
   onEntranceComplete: () => void;
@@ -21,6 +22,7 @@ const fadeUpVariants = {
 
 export function HomeView({
   onNavigate,
+  onPortraitSlotChange,
   reducedMotion,
   playEntrance,
   onEntranceComplete,
@@ -200,6 +202,11 @@ export function HomeView({
           />
         </motion.div>
       </div>
+
+      <div
+        ref={onPortraitSlotChange}
+        className="home-portrait-slot"
+      />
     </section>
   );
 }

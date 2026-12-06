@@ -150,7 +150,13 @@ function LaptopModel({
   const projectedCorners = useRef(SCREEN_CORNERS.map(() => new Vector3()));
   const screenCenter = useRef(new Vector3());
   const worldScale = useRef(new Vector3());
+  const cameraRef = useRef<PerspectiveCamera | null>(null);
   const { viewport, invalidate, camera, size } = useThree();
+
+  useEffect(() => {
+    cameraRef.current =
+      camera instanceof PerspectiveCamera ? camera : null;
+  }, [camera]);
 
   useEffect(() => {
     const handlePointerMove = (event: PointerEvent) => {
@@ -168,6 +174,21 @@ function LaptopModel({
     const laptop = laptopRef.current;
     if (!laptop) return;
 
+    const activeCamera = cameraRef.current;
+    const isPhoneViewport = Math.min(size.width, size.height) <= 520;
+    const targetFov = isPhoneViewport ? 32 : 36;
+    if (
+      activeCamera &&
+      Math.abs(activeCamera.fov - targetFov) > 0.01
+    ) {
+      activeCamera.fov +=
+        (targetFov - activeCamera.fov) * (1 - Math.exp(-5 * delta));
+      if (Math.abs(activeCamera.fov - targetFov) < 0.05) {
+        activeCamera.fov = targetFov;
+      }
+      activeCamera.updateProjectionMatrix();
+    }
+
     const scrollElement = scrollRef.current;
     const scrollRange = scrollElement
       ? scrollElement.scrollHeight - scrollElement.clientHeight
@@ -176,16 +197,17 @@ function LaptopModel({
       scrollElement && scrollRange > 0
         ? Math.min(1, Math.max(0, scrollElement.scrollTop / scrollRange))
         : 0;
+    const laptopScrollProgress = isPhoneViewport ? 0 : scrollProgress;
     const routeProgress = VIEW_INDEX[activeView] / 5;
     const smooth = 1 - Math.exp(-4.4 * delta);
     const compactScale = Math.min(1, viewport.width / 9.2);
     const targetX = reducedMotion
       ? 0
-      : pointer.current.y * -0.035 + scrollProgress * 0.035;
+      : pointer.current.y * -0.035 + laptopScrollProgress * 0.035;
     const targetY = reducedMotion
       ? 0
       : pointer.current.x * 0.075 + (routeProgress - 0.5) * 0.035;
-    const targetYPosition = -0.22 + scrollProgress * 0.12;
+    const targetYPosition = -0.22 + laptopScrollProgress * 0.12;
 
     laptop.rotation.x += (targetX - laptop.rotation.x) * smooth;
     laptop.rotation.y += (targetY - laptop.rotation.y) * smooth;
@@ -194,20 +216,20 @@ function LaptopModel({
 
     const screen = screenRef.current;
     const overlay = screenOverlayRef.current;
-    if (screen && overlay && camera instanceof PerspectiveCamera) {
+    if (screen && overlay && activeCamera) {
       laptop.updateMatrixWorld(true);
       screen.updateWorldMatrix(true, false);
-      camera.updateMatrixWorld();
+      activeCamera.updateMatrixWorld();
 
       screen.getWorldPosition(screenCenter.current);
-      screenCenter.current.applyMatrix4(camera.matrixWorldInverse);
+      screenCenter.current.applyMatrix4(activeCamera.matrixWorldInverse);
       const screenDepth = -screenCenter.current.z;
 
       if (screenDepth > 0) {
         screen.getWorldScale(worldScale.current);
         const pixelsPerWorldUnit =
           size.height /
-          (2 * screenDepth * Math.tan((camera.fov * Math.PI) / 360));
+          (2 * screenDepth * Math.tan((activeCamera.fov * Math.PI) / 360));
         const screenWidth = Math.round(
           8.12 * worldScale.current.x * pixelsPerWorldUnit,
         );

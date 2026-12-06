@@ -1,6 +1,6 @@
 import { ArrowUpRight } from 'lucide-react';
 import { motion } from 'framer-motion';
-import { useState } from 'react';
+import { useCallback, useRef, useState } from 'react';
 import type { ProjectItem } from '../config/site';
 import { ProjectPreview } from './ProjectPreview';
 
@@ -20,7 +20,44 @@ export function ProjectList({
   reducedMotion,
 }: ProjectListProps) {
   const [previewProject, setPreviewProject] = useState<ProjectItem | null>(null);
-  const [previewPointer, setPreviewPointer] = useState<{ x: number; y: number } | null>(null);
+  const previewElementRef = useRef<HTMLDivElement | null>(null);
+  const previewPositionRef = useRef({ x: -292, y: -204 });
+
+  const updatePreviewPosition = useCallback(
+    (x: number, y: number) => {
+      const previewWidth = 276;
+      const previewHeight = 188;
+      const left =
+        x + 24 + previewWidth > window.innerWidth
+          ? x - previewWidth - 24
+          : x + 24;
+      const top = Math.min(
+        Math.max(y - previewHeight * 0.45, 16),
+        Math.max(16, window.innerHeight - previewHeight - 16),
+      );
+      previewPositionRef.current = { x: left, y: top };
+      previewElementRef.current?.style.setProperty('translate', `${left}px ${top}px`);
+    },
+    [],
+  );
+
+  const setPreviewElement = useCallback((element: HTMLDivElement | null) => {
+    previewElementRef.current = element;
+    if (element) {
+      const { x, y } = previewPositionRef.current;
+      element.style.setProperty('translate', `${x}px ${y}px`);
+    }
+  }, []);
+
+  const handlePreviewFocus = useCallback(
+    (trigger: HTMLButtonElement, project: ProjectItem) => {
+      if (reducedMotion) return;
+      const rect = trigger.getBoundingClientRect();
+      setPreviewProject(project);
+      updatePreviewPosition(rect.right - 300, rect.top + rect.height / 2);
+    },
+    [reducedMotion, updatePreviewPosition],
+  );
 
   return (
     <>
@@ -55,31 +92,22 @@ export function ProjectList({
                 onHover?.();
                 if (!reducedMotion) {
                   setPreviewProject(project);
-                  setPreviewPointer({ x: event.clientX, y: event.clientY });
+                  updatePreviewPosition(event.clientX, event.clientY);
                 }
               }}
               onMouseMove={(event) => {
                 if (!reducedMotion) {
-                  setPreviewPointer({ x: event.clientX, y: event.clientY });
+                  updatePreviewPosition(event.clientX, event.clientY);
                 }
               }}
               onMouseLeave={() => {
                 setPreviewProject(null);
-                setPreviewPointer(null);
               }}
               onFocus={(event) => {
-                if (!reducedMotion) {
-                  const rect = event.currentTarget.getBoundingClientRect();
-                  setPreviewProject(project);
-                  setPreviewPointer({
-                    x: rect.right - 300,
-                    y: rect.top + rect.height / 2,
-                  });
-                }
+                handlePreviewFocus(event.currentTarget, project);
               }}
               onBlur={() => {
                 setPreviewProject(null);
-                setPreviewPointer(null);
               }}
               aria-haspopup="dialog"
               aria-expanded={isSelected}
@@ -126,7 +154,7 @@ export function ProjectList({
       <ProjectPreview
         project={previewProject}
         reducedMotion={reducedMotion}
-        pointer={previewPointer}
+        previewRef={setPreviewElement}
       />
     </>
   );

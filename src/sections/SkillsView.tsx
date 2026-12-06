@@ -1,6 +1,13 @@
 import { SITE_CONFIG } from '../config/site';
-import { AnimatePresence, motion, useMotionValue, useSpring, useTransform } from 'framer-motion';
-import { useState } from 'react';
+import {
+  AnimatePresence,
+  motion,
+  useInView,
+  useMotionValue,
+  useSpring,
+  useTransform,
+} from 'framer-motion';
+import { useRef, useState } from 'react';
 
 const marqueeSkillNames = [
   'HTML/CSS',
@@ -65,6 +72,10 @@ interface SkillsViewProps {
 
 export function SkillsView({ reducedMotion }: SkillsViewProps) {
   const immediate = reducedMotion;
+  const marqueeRef = useRef<HTMLDivElement | null>(null);
+  const constellationRef = useRef<HTMLDivElement | null>(null);
+  const marqueeInView = useInView(marqueeRef, { amount: 0.1 });
+  const constellationInView = useInView(constellationRef, { amount: 0.1 });
   const [selectedSkill, setSelectedSkill] = useState<string>(SITE_CONFIG.skills[0].items[0]);
 
   const selectedGroup =
@@ -132,7 +143,8 @@ export function SkillsView({ reducedMotion }: SkillsViewProps) {
         />
 
         <div
-          className={`skills-marquee${immediate ? ' skills-marquee--static' : ''}`}
+          ref={marqueeRef}
+          className={`skills-marquee${immediate ? ' skills-marquee--static' : ''}${!immediate && !marqueeInView ? ' skills-marquee--paused' : ''}`}
           role="region"
           aria-label="Skills"
           tabIndex={0}
@@ -225,7 +237,8 @@ export function SkillsView({ reducedMotion }: SkillsViewProps) {
         </div>
 
         <div
-          className={`skill-constellation${immediate ? ' skill-constellation--static' : ''}`}
+          ref={constellationRef}
+          className={`skill-constellation${immediate ? ' skill-constellation--static' : ''}${!immediate && !constellationInView ? ' skill-constellation--paused' : ''}`}
           role="group"
           aria-label="Interactive skill constellation"
         >
@@ -285,7 +298,7 @@ export function SkillsView({ reducedMotion }: SkillsViewProps) {
                   r={index % 2 === 0 ? 1.4 : 1}
                 />
               ))}
-              {activeNode && !immediate && (
+              {activeNode && !immediate && constellationInView && (
                 <motion.circle
                   key={activeNode.groupId}
                   className="skill-constellation__particle"

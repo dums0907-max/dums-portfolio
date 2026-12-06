@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 
-const frameModules = import.meta.glob('/src/assets/character-frames/*.png', {
+const frameModules = import.meta.glob('/src/assets/character-frames-webp/*.webp', {
   eager: true,
   query: '?url',
   import: 'default',
@@ -29,10 +30,49 @@ const FALLBACK_BG_HEX = '#F3E1D3';
 const SMOOTHING_RATE = 8;
 const SETTLE_EPSILON = 0.001;
 const TARGET_FRAME_EPSILON = 0.35;
+const MOBILE_LAYOUT_QUERY =
+  '(max-width: 767px), (max-height: 500px) and (orientation: landscape)';
+const PORTRAIT_SLOT_LAYOUT_QUERY =
+  '(max-width: 900px), (max-height: 500px) and (orientation: landscape)';
+const MAX_SENSOR_TILT_DEGREES = 24;
+const SENSOR_FILTER_RATE = 10;
+
+type MotionStatus =
+  | 'idle'
+  | 'needs-permission'
+  | 'requesting'
+  | 'active'
+  | 'denied'
+  | 'unavailable'
+  | 'reduced';
+
+type PermissionFlow = 'prompt' | 'requesting' | 'granted' | 'denied';
+type OrientationEventConstructor = {
+  requestPermission?: () => Promise<'granted' | 'denied'>;
+};
+
+function getOrientationEventConstructor():
+  | OrientationEventConstructor
+  | null {
+  if (typeof window === 'undefined') return null;
+  return (
+    window as Window & {
+      DeviceOrientationEvent?: OrientationEventConstructor;
+    }
+  ).DeviceOrientationEvent ?? null;
+}
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, value));
+}
+
+function normalizeDegrees(value: number): number {
+  return ((value + 180) % 360 + 360) % 360 - 180;
+}
 
 if (!FRAME_COUNT_VALID && typeof console !== 'undefined') {
   console.error(
-    `[CharacterCanvas] Expected ${EXPECTED_FRAME_COUNT} frames in /src/assets/character-frames but found ${TOTAL_FRAMES}. ` +
+    `[CharacterCanvas] Expected ${EXPECTED_FRAME_COUNT} frames in /src/assets/character-frames-webp but found ${TOTAL_FRAMES}. ` +
       'Showing the static fallback. Remove stale images from that folder or update EXPECTED_FRAME_COUNT.',
   );
 }
@@ -65,6 +105,9 @@ interface CanvasGeometry {
 interface CharacterCanvasProps {
   reducedMotion: boolean;
   displayMode?: 'viewport' | 'screen';
+  mobilePortraitTarget?: HTMLDivElement | null;
+  isHomeActive?: boolean;
+  is3dMode?: boolean;
 }
 
 function sampleCornerBackgroundColor(
@@ -135,6 +178,7 @@ function computeGeometry(
   cssWidth: number,
   cssHeight: number,
   dpr: number,
+  portraitSlot = false,
 ): CanvasGeometry {
   const aspect = SOURCE_WIDTH / SOURCE_HEIGHT;
   const isMobile = cssWidth < 768;
@@ -143,7 +187,10 @@ function computeGeometry(
   let drawH: number;
   let targetCenterX: number;
 
-  if (isMobile) {
+  if (portraitSlot) {
+    drawH = Math.min(cssHeight * 0.96, cssWidth * 0.92);
+    targetCenterX = cssWidth * 0.5;
+  } else if (isMobile) {
     drawH = Math.min(cssHeight * 0.48, cssWidth * 0.92);
     targetCenterX = cssWidth * 0.54;
   } else if (isTablet) {
@@ -156,8 +203,10 @@ function computeGeometry(
 
   const drawW = drawH * aspect;
   const drawX = targetCenterX - drawW * SUBJECT_CENTER_X_FRAC;
-  const minTop = isMobile ? cssHeight * 0.48 : 60;
-  const drawY = Math.max(minTop, cssHeight - drawH);
+  const minTop = portraitSlot ? 0 : isMobile ? cssHeight * 0.48 : 60;
+  const drawY = portraitSlot
+    ? (cssHeight - drawH) / 2
+    : Math.max(minTop, cssHeight - drawH);
 
   return {
     cssWidth,
@@ -193,17 +242,81 @@ function buildPriorityOrder(total: number): number[] {
 export function CharacterCanvas({
   reducedMotion,
   displayMode = 'viewport',
+  mobilePortraitTarget = null,
+  isHomeActive = false,
+  is3dMode = false,
 }: CharacterCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [isMobileLayout, setIsMobileLayout] = useState(() =>
+    typeof window !== 'undefined' &&
+    window.matchMedia(MOBILE_LAYOUT_QUERY).matches,
+  );
+  const [isPortraitSlotLayout, setIsPortraitSlotLayout] = useState(() =>
+    typeof window !== 'undefined' &&
+    window.matchMedia(PORTRAIT_SLOT_LAYOUT_QUERY).matches,
+  );
+  const [permissionFlow, setPermissionFlow] =
+    useState<PermissionFlow>('prompt');
+  const [sensorUnavailable, setSensorUnavailable] = useState(false);
   const [fallbackVisible, setFallbackVisible] = useState(
     TOTAL_FRAMES === 0 || !FRAME_COUNT_VALID,
   );
 
   const reducedMotionRef = useRef(reducedMotion);
+  const isMobileLayoutRef = useRef(isMobileLayout);
+  const isPortraitSlotLayoutRef = useRef(isPortraitSlotLayout);
+  const isHomeActiveRef = useRef(isHomeActive);
+  const is3dModeRef = useRef(is3dMode);
+  const mobilePortraitTargetRef = useRef(mobilePortraitTarget);
+  const cacheActiveRef = useRef(true);
+  const updateMotionFrameRef = useRef<(x: number, y: number) => void>(() => {});
+  const returnToNeutralRef = useRef<() => void>(() => {});
+  const startOrientationRef = useRef<(() => void) | null>(null);
+  const permissionRequestAttemptedRef = useRef(false);
+  const orientationConstructor = getOrientationEventConstructor();
+  const requestPermission = orientationConstructor?.requestPermission;
 
   useEffect(() => {
     reducedMotionRef.current = reducedMotion;
   }, [reducedMotion]);
+
+  useLayoutEffect(() => {
+    isMobileLayoutRef.current = isMobileLayout;
+    isPortraitSlotLayoutRef.current = isPortraitSlotLayout;
+    isHomeActiveRef.current = isHomeActive;
+    is3dModeRef.current = is3dMode;
+    mobilePortraitTargetRef.current = mobilePortraitTarget;
+  }, [
+    isMobileLayout,
+    isPortraitSlotLayout,
+    isHomeActive,
+    is3dMode,
+    mobilePortraitTarget,
+  ]);
+
+  const shouldTrackDeviceMotion =
+    isMobileLayout &&
+    (isHomeActive || (is3dMode && displayMode === 'screen'));
+
+  useEffect(() => {
+    const query = window.matchMedia(MOBILE_LAYOUT_QUERY);
+    const updateLayout = (event: MediaQueryListEvent) => {
+      setIsMobileLayout(event.matches);
+    };
+
+    query.addEventListener('change', updateLayout);
+    return () => query.removeEventListener('change', updateLayout);
+  }, []);
+
+  useEffect(() => {
+    const query = window.matchMedia(PORTRAIT_SLOT_LAYOUT_QUERY);
+    const updateLayout = (event: MediaQueryListEvent) => {
+      setIsPortraitSlotLayout(event.matches);
+    };
+
+    query.addEventListener('change', updateLayout);
+    return () => query.removeEventListener('change', updateLayout);
+  }, []);
 
   const bgHexRef = useRef<string>(FALLBACK_BG_HEX);
   const bgSampledRef = useRef<boolean>(false);
@@ -244,6 +357,21 @@ export function CharacterCanvas({
   const lastTickTimeRef = useRef<number>(0);
 
   useEffect(() => {
+    const inFlight = inFlightRef.current;
+    const images = imagesRef.current;
+    const decodedFlags = decodedFlagsRef.current;
+    const failedFlags = failedFlagsRef.current;
+    cacheActiveRef.current = true;
+    return () => {
+      cacheActiveRef.current = false;
+      inFlight.clear();
+      images.fill(null);
+      decodedFlags.fill(false);
+      failedFlags.fill(false);
+    };
+  }, []);
+
+  useEffect(() => {
     if (TOTAL_FRAMES === 0 || !FRAME_COUNT_VALID) {
       return;
     }
@@ -263,9 +391,7 @@ export function CharacterCanvas({
     const failedFlags = failedFlagsRef.current;
     const inFlight = inFlightRef.current;
 
-    // Memory budget. Each decoded 1280x720 frame is ~3.5 MiB of RGBA, so keeping
-    // all 168 decoded can approach ~590 MiB. Only devices known to have plenty of
-    // memory keep the full sequence; others use a bounded cache around the pointer.
+    // Each decoded 1280x720 frame is ~3.5 MiB of RGBA, so keep a small rolling cache.
     const deviceMemory =
       typeof navigator !== 'undefined'
         ? (navigator as Navigator & { deviceMemory?: number }).deviceMemory
@@ -275,12 +401,10 @@ export function CharacterCanvas({
       window.matchMedia('(pointer: coarse)').matches;
     const isConstrained =
       coarsePointer || (typeof deviceMemory === 'number' && deviceMemory <= 4);
-    const maxConcurrentLoads = isConstrained ? 2 : 6;
+    const maxConcurrentLoads = isConstrained ? 2 : 4;
     const maxCachedFrames = isConstrained
-      ? Math.min(48, TOTAL_FRAMES)
-      : typeof deviceMemory === 'number' && deviceMemory >= 8
-        ? TOTAL_FRAMES
-        : Math.min(96, TOTAL_FRAMES);
+      ? Math.min(20, TOTAL_FRAMES)
+      : Math.min(32, TOTAL_FRAMES);
 
     // With a bounded cache, only queue what fits; the rest streams in around the pointer.
     const priorityQueue = buildPriorityOrder(TOTAL_FRAMES).slice(
@@ -399,7 +523,7 @@ export function CharacterCanvas({
             images[clamped] = img;
           }
           await img.decode();
-          if (disposed) return null;
+          if (!cacheActiveRef.current) return null;
 
           if (
             img.naturalWidth !== SOURCE_WIDTH ||
@@ -458,16 +582,19 @@ export function CharacterCanvas({
 
           return img;
         } catch {
-          if (disposed) return null;
+          if (!cacheActiveRef.current) return null;
           failedFlags[clamped] = true;
           images[clamped] = null;
           return null;
-        } finally {
-          inFlight.delete(clamped);
         }
       })();
 
       inFlight.set(clamped, promise);
+      void promise.then(() => {
+        if (inFlight.get(clamped) === promise) {
+          inFlight.delete(clamped);
+        }
+      });
       return promise;
     };
 
@@ -528,11 +655,18 @@ export function CharacterCanvas({
       const cssWidth = container?.clientWidth || window.innerWidth;
       const cssHeight = container?.clientHeight || window.innerHeight;
       const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
-      const next = computeGeometry(cssWidth, cssHeight, dpr);
+      const isPortraitSlot =
+        displayMode === 'screen' &&
+        isPortraitSlotLayoutRef.current &&
+        isHomeActiveRef.current &&
+        canvas.parentElement === mobilePortraitTargetRef.current;
+      const next = computeGeometry(cssWidth, cssHeight, dpr, isPortraitSlot);
       geometryRef.current = next;
 
-      canvas.width = Math.round(cssWidth * dpr);
-      canvas.height = Math.round(cssHeight * dpr);
+      const pixelWidth = Math.round(cssWidth * dpr);
+      const pixelHeight = Math.round(cssHeight * dpr);
+      if (canvas.width !== pixelWidth) canvas.width = pixelWidth;
+      if (canvas.height !== pixelHeight) canvas.height = pixelHeight;
       canvas.style.width = displayMode === 'screen' ? '100%' : `${cssWidth}px`;
       canvas.style.height = displayMode === 'screen' ? '100%' : `${cssHeight}px`;
 
@@ -606,11 +740,42 @@ export function CharacterCanvas({
       targetFrame.current = NEUTRAL_FRAME_INDEX;
       ensureLoop();
     };
+    returnToNeutralRef.current = returnToNeutral;
+
+    updateMotionFrameRef.current = (x, y) => {
+      if (reducedMotionRef.current) return;
+      const magnitude = Math.hypot(x, y);
+      if (magnitude < 0.12) {
+        returnToNeutral();
+        return;
+      }
+
+      let angle = Math.atan2(y, x);
+      if (angle < 0) angle += Math.PI * 2;
+      const nextTarget = wrapFrame(
+        (angle / (Math.PI * 2)) * TOTAL_FRAMES,
+        TOTAL_FRAMES,
+      );
+      if (
+        Math.abs(
+          shortestCircularDelta(
+            targetFrame.current,
+            nextTarget,
+            TOTAL_FRAMES,
+          ),
+        ) < TARGET_FRAME_EPSILON
+      ) {
+        return;
+      }
+      targetFrame.current = nextTarget;
+      prioritizeAround(nextTarget);
+      ensureLoop();
+    };
 
     // Angle of the pointer around the character's face selects a position on the
     // circular sequence: right = 0, up = 1/4, left = 1/2, down = 3/4 of the loop.
     const updateTargetFromPointer = (clientX: number, clientY: number) => {
-      if (reducedMotionRef.current) return;
+      if (reducedMotionRef.current || isMobileLayoutRef.current) return;
 
       const geom = geometryRef.current;
       const rect = canvas.getBoundingClientRect();
@@ -646,10 +811,21 @@ export function CharacterCanvas({
       ensureLoop();
     };
 
-    // Pointer Events cover mouse, pen and touch with a single code path.
+    let pointerFrameId: number | null = null;
+    let latestPointer: { x: number; y: number } | null = null;
+
+    // Coalesce high-frequency pointer events so layout reads and frame prioritizing
+    // happen at most once per display frame.
     const handlePointerMove = (event: PointerEvent) => {
-      if (event.pointerType === 'touch') return;
-      updateTargetFromPointer(event.clientX, event.clientY);
+      if (event.pointerType === 'touch' || isMobileLayoutRef.current) return;
+      latestPointer = { x: event.clientX, y: event.clientY };
+      if (pointerFrameId !== null) return;
+      pointerFrameId = window.requestAnimationFrame(() => {
+        pointerFrameId = null;
+        if (latestPointer) {
+          updateTargetFromPointer(latestPointer.x, latestPointer.y);
+        }
+      });
     };
 
     const handlePointerReset = returnToNeutral;
@@ -697,38 +873,374 @@ export function CharacterCanvas({
     return () => {
       disposed = true;
       stopLoop();
+      if (pointerFrameId !== null) {
+        window.cancelAnimationFrame(pointerFrameId);
+      }
       if (easterEggTimer !== null) window.clearTimeout(easterEggTimer);
       resizeObserver?.disconnect();
+      updateMotionFrameRef.current = () => {};
+      returnToNeutralRef.current = () => {};
       window.removeEventListener('resize', syncCanvasSize);
       window.removeEventListener('pointermove', handlePointerMove);
       window.removeEventListener('pointerdown', handlePointerMove);
       window.removeEventListener('jd-easter-egg', handleEasterEgg);
 
       // Release decoded images and bookkeeping so nothing outlives the component.
-      inFlight.clear();
       priorityQueue.length = 0;
       queuedSet.clear();
-      images.fill(null);
-      decodedFlags.fill(false);
-      failedFlags.fill(false);
     };
-  }, [displayMode]);
+  }, [
+    displayMode,
+    isMobileLayout,
+    isPortraitSlotLayout,
+    isHomeActive,
+    mobilePortraitTarget,
+  ]);
 
-  if (fallbackVisible) {
-    return (
-      <div
-        className={`character-canvas-fallback${displayMode === 'screen' ? ' character-canvas--screen' : ''}`}
-        aria-hidden="true"
-        style={{ backgroundColor: FALLBACK_BG_HEX }}
-      />
-    );
-  }
+  useEffect(() => {
+    if (!shouldTrackDeviceMotion) {
+      return;
+    }
+    if (reducedMotion) {
+      return;
+    }
 
-  return (
+    if (
+      !orientationConstructor ||
+      (typeof window !== 'undefined' && !window.isSecureContext)
+    ) {
+      return;
+    }
+
+    let baseline: { beta: number; gamma: number } | null = null;
+    let latest: { beta: number; gamma: number } | null = null;
+    let sensorFrameId: number | null = null;
+    let sensorTimeoutId: number | null = null;
+    let sensorEventReceived = false;
+    let lastFilterTime = 0;
+    let filteredX = 0;
+    let filteredY = 0;
+    let listening = false;
+
+    const clearSensorTimeout = () => {
+      if (sensorTimeoutId !== null) {
+        window.clearTimeout(sensorTimeoutId);
+        sensorTimeoutId = null;
+      }
+    };
+
+    const startSensorTimeout = () => {
+      clearSensorTimeout();
+      if (!listening || document.hidden) return;
+      sensorTimeoutId = window.setTimeout(() => {
+        sensorTimeoutId = null;
+        if (!sensorEventReceived) setSensorUnavailable(true);
+      }, 1800);
+    };
+
+    const resetCalibration = () => {
+      baseline = null;
+      latest = null;
+      lastFilterTime = 0;
+      filteredX = 0;
+      filteredY = 0;
+      sensorEventReceived = false;
+      setSensorUnavailable(false);
+      if (sensorFrameId !== null) {
+        window.cancelAnimationFrame(sensorFrameId);
+        sensorFrameId = null;
+      }
+      returnToNeutralRef.current();
+      startSensorTimeout();
+    };
+
+    const handleOrientation = (event: DeviceOrientationEvent) => {
+      if (
+        document.hidden ||
+        !isMobileLayoutRef.current ||
+        (!isHomeActiveRef.current &&
+          !(is3dModeRef.current && displayMode === 'screen')) ||
+        event.beta === null ||
+        event.gamma === null ||
+        !Number.isFinite(event.beta) ||
+        !Number.isFinite(event.gamma)
+      ) {
+        return;
+      }
+
+      if (!sensorEventReceived) {
+        sensorEventReceived = true;
+        setSensorUnavailable(false);
+        clearSensorTimeout();
+      }
+      latest = { beta: event.beta, gamma: event.gamma };
+      if (sensorFrameId !== null) return;
+      sensorFrameId = window.requestAnimationFrame((timestamp) => {
+        sensorFrameId = null;
+        if (!latest || document.hidden) return;
+
+        if (!baseline) {
+          baseline = latest;
+          return;
+        }
+
+        const betaDelta = normalizeDegrees(latest.beta - baseline.beta);
+        const gammaDelta = normalizeDegrees(latest.gamma - baseline.gamma);
+        const legacyScreenAngle = (
+          window as Window & { orientation?: number }
+        ).orientation;
+        const screenAngle =
+          window.screen.orientation?.angle ??
+          legacyScreenAngle ??
+          (window.innerWidth > window.innerHeight ? 90 : 0);
+        const angle = (normalizeDegrees(screenAngle) * Math.PI) / 180;
+        const portraitX = gammaDelta;
+        const portraitY = -betaDelta;
+        const screenX =
+          portraitX * Math.cos(angle) - portraitY * Math.sin(angle);
+        const screenY =
+          portraitX * Math.sin(angle) + portraitY * Math.cos(angle);
+        const deadZone = 1.5;
+        const normalizedX =
+          Math.abs(screenX) < deadZone
+            ? 0
+            : clamp(screenX / MAX_SENSOR_TILT_DEGREES, -1, 1);
+        const normalizedY =
+          Math.abs(screenY) < deadZone
+            ? 0
+            : clamp(screenY / MAX_SENSOR_TILT_DEGREES, -1, 1);
+
+        const deltaTime = lastFilterTime
+          ? Math.min(0.1, (timestamp - lastFilterTime) / 1000)
+          : 1 / 60;
+        lastFilterTime = timestamp;
+        const alpha = 1 - Math.exp(-SENSOR_FILTER_RATE * deltaTime);
+        filteredX += (normalizedX - filteredX) * alpha;
+        filteredY += (normalizedY - filteredY) * alpha;
+        updateMotionFrameRef.current(filteredX, filteredY);
+      });
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.hidden) {
+        clearSensorTimeout();
+        baseline = null;
+        latest = null;
+        sensorEventReceived = false;
+        if (sensorFrameId !== null) {
+          window.cancelAnimationFrame(sensorFrameId);
+          sensorFrameId = null;
+        }
+      } else {
+        resetCalibration();
+      }
+    };
+
+    const handleOrientationChange = () => {
+      resetCalibration();
+    };
+
+    const startListening = () => {
+      if (listening) return;
+      listening = true;
+      resetCalibration();
+      window.addEventListener('deviceorientation', handleOrientation, {
+        passive: true,
+      });
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+      window.addEventListener('orientationchange', handleOrientationChange, {
+        passive: true,
+      });
+      window.screen.orientation?.addEventListener(
+        'change',
+        handleOrientationChange,
+      );
+    };
+
+    const stopListening = () => {
+      clearSensorTimeout();
+      if (sensorFrameId !== null) {
+        window.cancelAnimationFrame(sensorFrameId);
+        sensorFrameId = null;
+      }
+      if (listening) {
+        listening = false;
+        window.removeEventListener('deviceorientation', handleOrientation);
+        document.removeEventListener(
+          'visibilitychange',
+          handleVisibilityChange,
+        );
+        window.removeEventListener(
+          'orientationchange',
+          handleOrientationChange,
+        );
+        window.screen.orientation?.removeEventListener(
+          'change',
+          handleOrientationChange,
+        );
+      }
+      baseline = null;
+      latest = null;
+      returnToNeutralRef.current();
+    };
+
+    startOrientationRef.current = startListening;
+    if (requestPermission && permissionFlow !== 'granted') return stopListening;
+    startListening();
+
+    return () => {
+      stopListening();
+      startOrientationRef.current = null;
+    };
+  }, [
+    shouldTrackDeviceMotion,
+    displayMode,
+    orientationConstructor,
+    permissionFlow,
+    reducedMotion,
+    requestPermission,
+  ]);
+
+  const enableMotion = async () => {
+    if (!requestPermission) {
+      startOrientationRef.current?.();
+      return;
+    }
+    if (
+      permissionFlow !== 'prompt' ||
+      permissionRequestAttemptedRef.current
+    ) {
+      return;
+    }
+
+    permissionRequestAttemptedRef.current = true;
+    setPermissionFlow('requesting');
+    let permission: 'granted' | 'denied';
+    try {
+      permission = await requestPermission.call(
+        orientationConstructor,
+      );
+    } catch (error) {
+      console.warn(
+        '[CharacterCanvas] Device orientation permission request failed.',
+        error,
+      );
+      setPermissionFlow('denied');
+      return;
+    }
+
+    if (permission !== 'granted') {
+      setPermissionFlow('denied');
+      return;
+    }
+
+    setPermissionFlow('granted');
+    startOrientationRef.current?.();
+  };
+
+  const effectiveMotionStatus: MotionStatus =
+    !shouldTrackDeviceMotion
+      ? 'idle'
+      : reducedMotion
+        ? 'reduced'
+        : !orientationConstructor ||
+            (typeof window !== 'undefined' && !window.isSecureContext)
+          ? 'unavailable'
+          : requestPermission && permissionFlow !== 'granted'
+            ? permissionFlow === 'prompt'
+              ? 'needs-permission'
+              : permissionFlow
+            : sensorUnavailable
+              ? 'unavailable'
+              : 'active';
+
+  const canvasContent = fallbackVisible ? (
+    <div
+      className={`character-canvas-fallback${displayMode === 'screen' ? ' character-canvas--screen' : ''}`}
+      aria-hidden="true"
+      style={{ backgroundColor: FALLBACK_BG_HEX }}
+    />
+  ) : (
     <canvas
       ref={canvasRef}
       className={`character-canvas${displayMode === 'screen' ? ' character-canvas--screen' : ''}`}
       aria-hidden="true"
     />
+  );
+
+  const screenMotionControl =
+    is3dMode &&
+    displayMode === 'screen' &&
+    isMobileLayout &&
+    (effectiveMotionStatus === 'needs-permission' ||
+      effectiveMotionStatus === 'requesting' ||
+      effectiveMotionStatus === 'denied' ||
+      effectiveMotionStatus === 'unavailable') ? (
+      <div className="character-motion-control--screen">
+        {effectiveMotionStatus === 'needs-permission' && (
+          <button
+            type="button"
+            onClick={() => void enableMotion()}
+            aria-label="Enable character motion tracking"
+          >
+            Enable motion
+          </button>
+        )}
+        {effectiveMotionStatus === 'requesting' && (
+          <span role="status">Requesting motion access…</span>
+        )}
+        {(effectiveMotionStatus === 'denied' ||
+          effectiveMotionStatus === 'unavailable') && (
+          <span role="status">Motion tracking unavailable</span>
+        )}
+      </div>
+    ) : null;
+
+  if (
+    isPortraitSlotLayout &&
+    isHomeActive &&
+    mobilePortraitTarget &&
+    displayMode === 'screen'
+  ) {
+    return (
+      <>
+        {createPortal(
+          <>
+            {canvasContent}
+            {!is3dMode &&
+              effectiveMotionStatus === 'needs-permission' && (
+                <button
+                  type="button"
+                  className="home-motion-control"
+                  onClick={() => void enableMotion()}
+                >
+                  Enable motion
+                </button>
+              )}
+            {!is3dMode &&
+              effectiveMotionStatus === 'requesting' && (
+                <span className="home-motion-status" role="status">
+                  Requesting motion access…
+                </span>
+              )}
+            {!is3dMode &&
+              effectiveMotionStatus === 'denied' && (
+                <span className="home-motion-status" role="status">
+                  Motion access unavailable
+                </span>
+              )}
+          </>,
+          mobilePortraitTarget,
+        )}
+        {screenMotionControl}
+      </>
+    );
+  }
+
+  return (
+    <>
+      {canvasContent}
+      {screenMotionControl}
+    </>
   );
 }
